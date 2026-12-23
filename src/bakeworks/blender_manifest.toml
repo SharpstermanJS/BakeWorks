@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+id = "bakeworks"
+version = "0.3.2"
+name = "BakeWorks"
+tagline = "Bake evaluated assets and masked decals to one PBR atlas"
+maintainer = "BakeWorks contributors"
+type = "add-on"
+tags = ["Material", "UV", "Game Engine"]
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
+[permissions]
+files = "Save baked assets and use a local workspace for baking"
+[build]
+paths_exclude_pattern = ["__pycache__/", "/*.pyc", "/.git/"]

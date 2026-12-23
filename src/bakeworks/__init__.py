@@ -1,0 +1,181 @@
+"""BakeWorks 0.3.2: selected-asset and target-projection baking."""
+bl_info={'name':'BakeWorks','author':'BakeWorks contributors','version':(0,3,2),'blender':(5,0,0),
+         'location':'3D View > Sidebar > BakeWorks','category':'Material'}
+
+import bpy
+from pathlib import Path
+from bpy.props import BoolProperty,EnumProperty,FloatProperty,IntProperty,PointerProperty,StringProperty
+from .jobs import BakeJob
+from .atlas import automatic_padding
+
+_active_job=None
+
+def _enable_padding_override(settings,context):
+    if settings.override_padding:settings.margin=automatic_padding(int(settings.resolution))
+
+
+class BW_Settings(bpy.types.PropertyGroup):
+    resolution:EnumProperty(name='Resolution',items=[(str(r),str(r),'') for r in (64,128,256,512,1024,2048,4096,8192)],default='2048')
+    override_padding:BoolProperty(name='Override padding',default=False,update=_enable_padding_override,description='Use an exact pixel value instead of automatic padding; unusable layouts stop with an error')
+    margin:IntProperty(name='Padding (px)',default=8,min=0,max=64,description='Exact manual padding per island; not reduced automatically')
+    auto_padding:IntProperty(name='Up to (px)',get=lambda s:automatic_padding(int(s.resolution)),description='Automatic upper limit; crowded layouts may use less. The completed bake reports the actual value')
+    output_dir:StringProperty(name='Output folder',subtype='DIR_PATH',default='//BakeWorks/')
+    normal_y:EnumProperty(name='Normal orientation',items=[('OPENGL','OpenGL (+Y)',''),('DIRECTX','DirectX (-Y)','')],default='OPENGL')
+    samples:IntProperty(name='Samples',default=32,min=1,max=512)
+    ao_strength:FloatProperty(name='Apply AO',default=1,min=0,max=1)
+    decal_distance:FloatProperty(name='Decal distance',default=0,min=0,description='Zero chooses a distance from asset size',subtype='DISTANCE')
+    hide_originals:BoolProperty(name='Hide originals after success',default=True)
+    advanced:BoolProperty(name='Advanced',default=False)
+    target_auto_uv:BoolProperty(name='Generate target UVs',default=False)
+    triangulate_output:BoolProperty(name='Triangulate Output',default=True,description='Triangulate only the evaluated output copy; bake and export the same triangles. Apply identical splits to a matching cage')
+    cage_extrusion:FloatProperty(name='Cage extrusion',default=0,min=0,description='Zero chooses an automatic distance',subtype='DISTANCE')
+    max_ray_distance:FloatProperty(name='Maximum ray distance',default=0,min=0,description='Zero chooses an automatic distance',subtype='DISTANCE')
+    custom_cage:PointerProperty(name='Custom cage',type=bpy.types.Object)
+
+
+class BW_State(bpy.types.PropertyGroup):
+    running:BoolProperty(default=False,options={'SKIP_SAVE'})
+    cancel:BoolProperty(default=False,options={'SKIP_SAVE'})
+    stage:StringProperty(default='Select the asset in Object Mode',options={'SKIP_SAVE'})
+    progress:FloatProperty(default=0,min=0,max=1,options={'SKIP_SAVE'})
+
+
+class BW_OT_Bake(bpy.types.Operator):
+    bl_idname='bakeworks.bake';bl_label='Bake';bl_description='Bake selected evaluated geometry and floating decals to one PBR atlas'
+    _timer=None
+
+    @classmethod
+    def poll(cls,context):return context.mode=='OBJECT' and bool(context.selected_objects) and not context.window_manager.bakeworks_state.running
+
+    def execute(self,context):
+        global _active_job
+        settings=context.scene.bakeworks
+        names=[o.name for o in context.selected_objects]
+        to_target=self.bl_idname.endswith('bake_to_target')
+        active=context.active_object
+        if to_target and (active is None or active.type!='MESH' or len(names)<2):
+            self.report({'ERROR'},'Select sources, then select a separate mesh target last.');return {'CANCELLED'}
+        if to_target:
+            names.remove(active.name)
+            if settings.custom_cage and settings.custom_cage.name in names:names.remove(settings.custom_cage.name)
+        if any(o.type not in {'MESH','CURVE','SURFACE','FONT','META'} for o in context.selected_objects):
+            self.report({'ERROR'},'Select geometry objects only; deselect lights, cameras and empties.');return {'CANCELLED'}
+        config={k:getattr(settings,k) for k in ('margin','override_padding','normal_y','samples','ao_strength','decal_distance')}
+        config['resolution']=int(settings.resolution)
+        if to_target:
+            config.update(mode='TARGET',target_name=active.name,target_auto_uv=settings.target_auto_uv,triangulate_output=settings.triangulate_output,
+                          cage_extrusion=settings.cage_extrusion,max_ray_distance=settings.max_ray_distance,
+                          cage_name=settings.custom_cage.name if settings.custom_cage else '')
+        active=context.active_object if context.active_object in context.selected_objects else context.selected_objects[0]
+        config['asset_name']=active.name+'_Baked'
+        root=bpy.path.abspath(settings.output_dir)
+        if not bpy.data.filepath and settings.output_dir.startswith('//'):
+            root=str(Path.home()/'Documents'/'BakeWorks')
+        source_objects=[obj for obj in context.selected_objects if not to_target or (obj!=active and obj!=settings.custom_cage)]
+        try:_active_job=BakeJob(context.scene,names,config,root,source_objects=source_objects,target_object=active if to_target else None,cage_object=settings.custom_cage if to_target else None)
+        except Exception as exc:self.report({'ERROR'},str(exc));return {'CANCELLED'}
+        state=context.window_manager.bakeworks_state;state.running=True;state.cancel=False;state.progress=0;state.stage='Preparing scene snapshot'
+        self._started=False;self._hide=settings.hide_originals
+        self._timer=context.window_manager.event_timer_add(.2,window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def finish(self,context):
+        global _active_job
+        if self._timer:context.window_manager.event_timer_remove(self._timer);self._timer=None
+        context.window_manager.bakeworks_state.running=False
+        _active_job=None
+
+    def modal(self,context,event):
+        global _active_job
+        state=context.window_manager.bakeworks_state
+        if event.type=='ESC' or state.cancel:
+            job=_active_job
+            try:
+                job.cancel();state.stage='Cancelled — originals preserved';state.progress=0
+                if job.recovery_path:state.stage+='; completed bake kept at '+str(job.recovery_path)
+                if job.cleanup_warnings:self.report({'WARNING'},job.cleanup_warnings[0])
+            except Exception as exc:
+                state.stage='Cancellation could not finish: '+str(exc);self.report({'ERROR'},state.stage)
+            finally:self.finish(context)
+            return {'CANCELLED'}
+        if event.type!='TIMER':return {'PASS_THROUGH'}
+        try:
+            if not self._started:_active_job.start();self._started=True
+            status=_active_job.poll();state.stage=status['stage'];state.progress=status['progress']
+            for area in context.screen.areas:area.tag_redraw()
+            if status.get('state')=='DONE':
+                obj,result=_active_job.import_result(context,self._hide)
+                state.stage=f"Complete: {obj.name}; padding {result['margin']} px";state.progress=1
+                self.report({'INFO'},'Bake saved to '+str(_active_job.output))
+                if result.get('uv_warnings'):self.report({'WARNING'},result['uv_warnings'][0])
+                if result.get('cleanup_warnings'):self.report({'WARNING'},'Bake complete; temporary folder cleanup was blocked. Textures were preserved. '+str(_active_job.folder))
+                self.finish(context);return {'FINISHED'}
+            if status.get('state') in {'ERROR','CANCELLED'}:raise RuntimeError(status['stage'])
+        except Exception as exc:
+            message=str(exc)
+            try:
+                if _active_job:
+                    try:
+                        log=_active_job.cancel(keep_log=True)
+                        if log:message+=' Log: '+str(log)
+                        if _active_job.recovery_path and str(_active_job.recovery_path) not in message:
+                            message+=' Completed local bake kept at '+str(_active_job.recovery_path)
+                        if _active_job.cleanup_warnings:message+=' Cleanup incomplete; some temporary files may remain.'
+                    except Exception as cleanup_error:message+=' Cleanup also failed: '+str(cleanup_error)
+                state.stage=message;self.report({'ERROR'},message)
+            finally:self.finish(context)
+            return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+
+class BW_OT_BakeToTarget(BW_OT_Bake):
+    bl_idname='bakeworks.bake_to_target';bl_label='Bake to Target'
+    bl_description='Project selected sources onto a copy of the active mesh using its UV atlas'
+    @classmethod
+    def poll(cls,context):
+        return BW_OT_Bake.poll(context) and len(context.selected_objects)>1 and context.active_object is not None and context.active_object.type=='MESH'
+
+
+class BW_OT_Cancel(bpy.types.Operator):
+    bl_idname='bakeworks.cancel';bl_label='Cancel'
+    def execute(self,context):context.window_manager.bakeworks_state.cancel=True;return {'FINISHED'}
+
+
+class BW_PT_Panel(bpy.types.Panel):
+    bl_label='BakeWorks';bl_idname='BW_PT_panel';bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='BakeWorks'
+    def draw(self,context):
+        layout=self.layout;s=context.scene.bakeworks;state=context.window_manager.bakeworks_state
+        col=layout.column();col.enabled=not state.running
+        col.prop(s,'resolution');col.prop(s,'output_dir');col.operator('bakeworks.bake',icon='RENDER_STILL')
+        col.operator('bakeworks.bake_to_target',icon='MOD_SHRINKWRAP')
+        if state.running:
+            if hasattr(layout,'progress'):layout.progress(factor=state.progress,type='BAR',text=f'{state.progress:.0%}')
+            else:layout.label(text=f'{state.progress:.0%}')
+            layout.operator('bakeworks.cancel',icon='CANCEL')
+        for line in [state.stage[i:i+42] for i in range(0,len(state.stage),42)]:layout.label(text=line)
+        col=layout.column();col.enabled=not state.running
+        col.prop(s,'advanced',icon='TRIA_DOWN' if s.advanced else 'TRIA_RIGHT',emboss=False)
+        if s.advanced:
+            box=col.box()
+            row=box.row(align=True);row.prop(s,'override_padding')
+            value=row.row(align=True);value.enabled=s.override_padding
+            value.prop(s,'margin' if s.override_padding else 'auto_padding')
+            for key in ('normal_y','samples','ao_strength','decal_distance','hide_originals'):box.prop(s,key)
+            box.label(text='Decals: priority, then name; later wins')
+            box=col.box();box.label(text='Bake to Target')
+            for key in ('triangulate_output','target_auto_uv','cage_extrusion','max_ray_distance','custom_cage'):box.prop(s,key)
+
+
+_classes=(BW_Settings,BW_State,BW_OT_Bake,BW_OT_BakeToTarget,BW_OT_Cancel,BW_PT_Panel)
+def register():
+    for cls in _classes:bpy.utils.register_class(cls)
+    bpy.types.Scene.bakeworks=PointerProperty(type=BW_Settings)
+    bpy.types.WindowManager.bakeworks_state=PointerProperty(type=BW_State)
+
+def unregister():
+    global _active_job
+    if _active_job:_active_job.cancel();_active_job=None
+    if hasattr(bpy.types.WindowManager,'bakeworks_state'):del bpy.types.WindowManager.bakeworks_state
+    if hasattr(bpy.types.Scene,'bakeworks'):del bpy.types.Scene.bakeworks
+    for cls in reversed(_classes):bpy.utils.unregister_class(cls)

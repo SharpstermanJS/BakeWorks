@@ -1,0 +1,67 @@
+# Python caches and editor settings
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Private configuration and credentials
+.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+.codex/
+.agents/
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+secrets.*
+
+# Blender scenes, assets and generated images
+*.blend
+*.blend[0-9]*
+*.blend@
+*.blend.gz
+*.blend.zip
+*.png
+*.jpg
+*.jpeg
+*.tga
+*.tif
+*.tiff
+*.exr
+*.hdr
+*.dds
+*.ktx
+*.ktx2
+*.fbx
+*.obj
+*.glb
+*.gltf
+*.abc
+*.usd*
+
+# Development artifacts and private inputs
+/tests/
+/phase*/
+/checkpoints/
+/release-preparation/
+/vendor/
+/commercial_assets/
+/BakeWorks/
+/BakeWorksOutput/
+*.log
+*.tmp
+*.bak
+bake_report.json
+
+# Only add-on ZIPs belong in the distribution directory
+*.zip
+/dist/*
+!/dist/bakeworks-*.zip
