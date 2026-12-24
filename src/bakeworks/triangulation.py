@@ -65,7 +65,9 @@ def apply(mesh,split):
         layer=result.uv_layers.new(name=name)
         for item,old in zip(layer.data,mapping):item.uv=values[old]
     if active:result.uv_layers.active_index=list(uv).index(active)
-    if normals:result.normals_split_custom_set([normals[index] for index in mapping])
+    if normals:
+        from .receivers import set_corner_normals
+        set_corner_normals(result,[normals[index] for index in mapping])
     return result
 
 

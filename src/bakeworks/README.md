@@ -4,9 +4,7 @@ BakeWorks is an independent Blender add-on for turning game assets into a mesh w
 
 Bake procedural materials, triplanar textures, UV-mapped trims, floating masked decals, and evaluated modifier geometry together. Use **Bake** to create an atlas for the selected asset, or **Bake to Target** to project its detail onto a separate mesh.
 
-Download: https://github.com/SharpstermanJS/BakeWorks
-
-Installable package: `bakeworks-0.3.2.zip`.
+Installable package: `bakeworks-0.4.2.zip`.
 
 ## Features
 
@@ -16,6 +14,7 @@ Installable package: `bakeworks-0.3.2.zip`.
 - Masked decals composited into the underlying material, including one final tangent-space normal map.
 - Evaluated geometry captured at the current frame, including modifiers and generated cable geometry.
 - Separate baked outputs, progress reporting, and cancellation. Original geometry and materials are preserved.
+- Self-contained GLB export of an existing baked asset, ready for Unreal's glTF importer.
 
 ## Requirements
 
@@ -43,6 +42,8 @@ Select only the geometry that belongs in the finished asset. Leave Boolean cutte
 
 BakeWorks creates a separate mesh in a **BakeWorks Output** collection, generates a shared UV atlas, and connects the completed maps to one Principled BSDF material. It preserves the evaluated shape without automatically decimating the asset. Originals are hidden after success by default; disable **Hide originals after success** under Advanced to keep them visible.
 
+Bake preserves evaluated shading normals and samples each component from its corresponding source, keeping nearby parts from replacing its material detail. All components share the finished atlas and material.
+
 The panel shows the current stage and progress. Use **Cancel** or **Escape** to stop a running job.
 
 ## Bake to a target
@@ -67,6 +68,20 @@ Under **Advanced > Bake to Target**:
 Triangulation preserves UV corner coordinates, smooth shading, sharp/seam edges, and evaluated corner normals. With triangulation disabled, valid triangles and quads remain intact; n-gons require triangulation before tangent calculation. Malformed geometry, degenerate faces, zero-area UVs, and overlapping UVs are rejected with an error. Even subpixel UV overlaps can prevent baking.
 
 Export the baked output to retain the triangulation used for its normal map. Target and cage originals remain unchanged.
+
+## Export a baked asset to GLB
+
+1. In Object Mode, select a completed BakeWorks output mesh and make it active.
+2. Click **Export GLB** in the BakeWorks panel.
+3. Choose a destination and save the `.glb` file.
+
+The file contains the evaluated mesh, existing atlas, normals, tangents, and embedded PBR textures. Export does not bake again or change the original mesh, material, or images. Other selected objects are excluded. Cancellation or failure preserves the existing asset and any previous destination file.
+
+The export material uses Base Color, Roughness, Metallic, Normal, Emission, and AO in the standard metal/rough PBR model. AO is exported separately from base color, and Blender's exporter packs compatible maps into occlusion/roughness/metallic channels. Blender's existing AO preview is unchanged. Optional transmission, separate specular, diffuse-roughness and IOR lobes from the Blender material are outside this six-map export model.
+
+DirectX normal maps are converted to OpenGL on a temporary copy using the baked normal-convention metadata. Missing maps or metadata produce an error. HDR emission is encoded as an sRGB PNG with a glTF emissive-strength factor, preserving intensities above 1 without embedding an EXR.
+
+Import the GLB into Unreal's Content Browser with its glTF/Interchange importer. Mesh, material and texture assets are created and connected automatically; Unreal 5.7 import was tested. Keep the baked output's geometry and UVs unchanged after baking for matching normal-map detail. Large exports can take several seconds while Blender's native exporter runs.
 
 ## Settings and texture output
 
@@ -103,8 +118,9 @@ For explicit control, add these object custom properties:
 - Materials must end in one directly connected Principled BSDF. Active coat, subsurface, anisotropy, sheen, thin film, thin-wall transmission, colored specular tint, volumes, material-output displacement, and shader mixtures are unsupported.
 - Negative or zero source/target scale is unsupported. Repair scale on a duplicate before baking.
 - Generated coordinates on modified source objects require stable explicit coordinates. From Instancer coordinates and Object Info Random also require preparation, as described by the error message.
+- Base normal detail uses Cycles normal baking. Normal Map and Bump nodes are supported; arbitrary vector-only BSDF normal graphs are not verified.
 - Very fine procedural and normal detail can change or become grainy at finite texture resolutions. Partial transparency is approximated through channel and normal-vector compositing. Material reproduction is not lossless.
-- Closely spaced surfaces, deep undercuts, and strongly folded n-gons may require a custom cage, adjusted ray distances, or explicit topology edits on a duplicate.
+- Bake to Target may require a custom cage or adjusted ray distances for closely spaced surfaces and deep undercuts. Thin or intersecting surfaces within one Bake source component may need preparation on a duplicate. Very small UV islands may require higher resolution.
 - Previous BakeWorks outputs cannot currently be used as sources for another bake. To add a decal, return to the original asset and bake it with the new decal selected.
 
 For blurry results, increase resolution or bake fewer components together. If an error names a material, UV problem, or missed projection, address that item before retrying. Errors include a log location for troubleshooting.

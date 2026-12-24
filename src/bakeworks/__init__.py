@@ -1,5 +1,5 @@
-"""BakeWorks 0.3.2: selected-asset and target-projection baking."""
-bl_info={'name':'BakeWorks','author':'BakeWorks contributors','version':(0,3,2),'blender':(5,0,0),
+"""BakeWorks 0.4.2: asset baking and isolated GLB export."""
+bl_info={'name':'BakeWorks','author':'BakeWorks contributors','version':(0,4,2),'blender':(5,0,0),
          'location':'3D View > Sidebar > BakeWorks','category':'Material'}
 
 import bpy
@@ -7,6 +7,8 @@ from pathlib import Path
 from bpy.props import BoolProperty,EnumProperty,FloatProperty,IntProperty,PointerProperty,StringProperty
 from .jobs import BakeJob
 from .atlas import automatic_padding
+from bpy_extras.io_utils import ExportHelper
+from . import export_glb
 
 _active_job=None
 
@@ -40,12 +42,19 @@ class BW_State(bpy.types.PropertyGroup):
     progress:FloatProperty(default=0,min=0,max=1,options={'SKIP_SAVE'})
 
 
-class BW_OT_Bake(bpy.types.Operator):
-    bl_idname='bakeworks.bake';bl_label='Bake';bl_description='Bake selected evaluated geometry and floating decals to one PBR atlas'
+class _BakeOperator:
+    """Shared behavior only: never register this mixin as an RNA operator."""
     _timer=None
 
     @classmethod
-    def poll(cls,context):return context.mode=='OBJECT' and bool(context.selected_objects) and not context.window_manager.bakeworks_state.running
+    def poll(cls,context):
+        if context.mode!='OBJECT':
+            cls.poll_message_set('Switch to Object Mode to bake the selected asset.');return False
+        if context.window_manager.bakeworks_state.running:
+            cls.poll_message_set('Wait for the active bake to finish, or cancel it.');return False
+        if not context.selected_objects:
+            cls.poll_message_set('Select the asset geometry to bake.');return False
+        return True
 
     def execute(self,context):
         global _active_job
@@ -129,12 +138,49 @@ class BW_OT_Bake(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 
-class BW_OT_BakeToTarget(BW_OT_Bake):
+class BW_OT_Bake(_BakeOperator,bpy.types.Operator):
+    bl_idname='bakeworks.bake';bl_label='Bake'
+    bl_description='Bake selected evaluated geometry and floating decals to one PBR atlas'
+
+
+class BW_OT_BakeToTarget(_BakeOperator,bpy.types.Operator):
     bl_idname='bakeworks.bake_to_target';bl_label='Bake to Target'
     bl_description='Project selected sources onto a copy of the active mesh using its UV atlas'
     @classmethod
     def poll(cls,context):
-        return BW_OT_Bake.poll(context) and len(context.selected_objects)>1 and context.active_object is not None and context.active_object.type=='MESH'
+        if not super().poll(context):return False
+        if len(context.selected_objects)<=1 or context.active_object not in context.selected_objects or context.active_object.type!='MESH':
+            cls.poll_message_set('Select sources, then select a separate mesh target last.');return False
+        return True
+
+
+class BW_OT_ExportGLB(bpy.types.Operator,ExportHelper):
+    bl_idname='bakeworks.export_glb';bl_label='Export GLB'
+    bl_description='Export the active baked asset with embedded PBR textures; originals are preserved'
+    filename_ext='.glb'
+    filter_glob:StringProperty(default='*.glb',options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls,context):
+        return not context.window_manager.bakeworks_state.running and export_glb.selected_output(context) is not None
+
+    def invoke(self,context,event):
+        if not self.filepath:self.filepath=bpy.path.clean_name(context.active_object.name)+'.glb'
+        return ExportHelper.invoke(self,context,event)
+
+    def execute(self,context):
+        try:
+            obj=export_glb.selected_output(context)
+            if obj is None:raise RuntimeError('Select an existing BakeWorks output mesh in Object Mode.')
+            path=export_glb.export(context,obj,self.filepath)
+        except export_glb.ExportCancelled as exc:
+            self.report({'INFO'},str(exc));return {'CANCELLED'}
+        except Exception as exc:
+            self.report({'ERROR'},'GLB export failed: '+str(exc));return {'CANCELLED'}
+        self.report({'INFO'},'GLB saved to '+str(path))
+        extra=export_glb.extra_channels(obj)
+        if extra:self.report({'WARNING'},'Exported six-map metal/rough PBR; optional Blender inputs omitted: '+', '.join(extra))
+        return {'FINISHED'}
 
 
 class BW_OT_Cancel(bpy.types.Operator):
@@ -149,6 +195,7 @@ class BW_PT_Panel(bpy.types.Panel):
         col=layout.column();col.enabled=not state.running
         col.prop(s,'resolution');col.prop(s,'output_dir');col.operator('bakeworks.bake',icon='RENDER_STILL')
         col.operator('bakeworks.bake_to_target',icon='MOD_SHRINKWRAP')
+        col.operator('bakeworks.export_glb',icon='EXPORT')
         if state.running:
             if hasattr(layout,'progress'):layout.progress(factor=state.progress,type='BAR',text=f'{state.progress:.0%}')
             else:layout.label(text=f'{state.progress:.0%}')
@@ -167,7 +214,7 @@ class BW_PT_Panel(bpy.types.Panel):
             for key in ('triangulate_output','target_auto_uv','cage_extrusion','max_ray_distance','custom_cage'):box.prop(s,key)
 
 
-_classes=(BW_Settings,BW_State,BW_OT_Bake,BW_OT_BakeToTarget,BW_OT_Cancel,BW_PT_Panel)
+_classes=(BW_Settings,BW_State,BW_OT_Bake,BW_OT_BakeToTarget,BW_OT_ExportGLB,BW_OT_Cancel,BW_PT_Panel)
 def register():
     for cls in _classes:bpy.utils.register_class(cls)
     bpy.types.Scene.bakeworks=PointerProperty(type=BW_Settings)

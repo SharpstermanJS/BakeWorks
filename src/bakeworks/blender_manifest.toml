@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "bakeworks"
-version = "0.3.2"
+version = "0.4.2"
 name = "BakeWorks"
 tagline = "Bake evaluated assets and masked decals to one PBR atlas"
 maintainer = "BakeWorks contributors"

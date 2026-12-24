@@ -10,9 +10,8 @@ def coordinates(mesh):
     return uv
 
 
-def measure(mesh, resolution):
-    """Continuous area and connected UV charts; independent of texture colors."""
-    mesh.calc_loop_triangles()
+def face_charts(mesh,split_normals=False):
+    """Connected UV charts, optionally separated at shading-normal boundaries."""
     uv = coordinates(mesh)
     if not np.isfinite(uv).all() or np.any(uv < -1e-6) or np.any(uv > 1+1e-6):
         raise RuntimeError('UV packing produced invalid coordinates outside the atlas. No textures were baked.')
@@ -32,14 +31,25 @@ def measure(mesh, resolution):
             # edge_index belongs to the original polygon edge, not the reordered loop.
             key = (mesh.loops[loops[index]].edge_index, *uv[a], *uv[b])
             if key in edges:
-                parent[root(polygon.index)] = root(edges[key])
+                other,oa,ob=edges[key]
+                continuous=not split_normals or (not mesh.edges[mesh.loops[loops[index]].edge_index].use_edge_sharp and
+                    mesh.corner_normals[a].vector.dot(mesh.corner_normals[oa].vector)>.99999 and
+                    mesh.corner_normals[b].vector.dot(mesh.corner_normals[ob].vector)>.99999)
+                if continuous:parent[root(polygon.index)] = root(other)
             else:
-                edges[key] = polygon.index
+                edges[key] = (polygon.index,a,b)
+    return np.array([root(p.index) for p in mesh.polygons],dtype=np.int32)
+
+
+def measure(mesh, resolution):
+    """Continuous area and connected UV charts; independent of texture colors."""
+    mesh.calc_loop_triangles()
+    uv=coordinates(mesh);labels=face_charts(mesh)
     charts = {}
     for tri in mesh.loop_triangles:
         a, b, c = uv[list(tri.loops)].astype(np.float64)
         area = abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))*.5
-        key = root(tri.polygon_index)
+        key = int(labels[tri.polygon_index])
         charts[key] = charts.get(key, 0.0) + float(area)
     values = np.array(list(charts.values()), dtype=np.float64)
     pixels = values * resolution**2

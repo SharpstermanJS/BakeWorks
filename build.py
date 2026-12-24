@@ -1,14 +1,15 @@
 """Build a reproducible Blender extension ZIP from an explicit file list."""
 import ast
 import hashlib
+from datetime import datetime, timedelta
 from pathlib import Path
 import tomllib
 import zipfile
 
 FILES = (
     '__init__.py', 'atlas.py', 'engine.py', 'jobs.py', 'materials.py',
-    'pixels.py', 'publish.py', 'storage.py', 'target.py', 'triangulation.py',
-    'worker.py', 'blender_manifest.toml', 'README.md', 'LICENSE.txt',
+    'pixels.py', 'publish.py', 'storage.py', 'target.py', 'triangulation.py', 'export_glb.py',
+    'worker.py', 'receivers.py', 'blender_manifest.toml', 'README.md', 'LICENSE.txt',
 )
 
 
@@ -27,9 +28,13 @@ def main():
     output = root / 'dist'
     output.mkdir(exist_ok=True)
     archive_path = output / f'bakeworks-{manifest["version"]}.zip'
+    # Stable within a release, different across releases: retained Python byte
+    # caches must not see identical timestamps for same-size updated modules.
+    major, minor, patch = map(int, manifest['version'].split('.'))
+    stamp = datetime(2026, 1, 1) + timedelta(days=major*366+minor, seconds=patch*2)
     with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name in sorted(FILES):
-            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo(name, date_time=stamp.timetuple()[:6])
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED

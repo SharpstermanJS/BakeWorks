@@ -51,12 +51,16 @@ def dilate(data, valid, margin, checkpoint=lambda: None):
     return a
 
 
-def raster(mesh, res, checkpoint=lambda: None):
+def raster(mesh, res, checkpoint=lambda: None, include_charts=False, face_labels=None):
     """Rasterize Blender loop tangent frames and source ownership in atlas space."""
     mesh.calc_loop_triangles()
     mesh.calc_tangents(uvmap='BakeWorksUV')
     frames = np.zeros((res,res,3,3),np.float32)
     owners = np.full((res,res),-1,np.int32)
+    if include_charts:
+        from .atlas import face_charts
+        if face_labels is None:face_labels=face_charts(mesh,split_normals=True)
+        charts=np.full((res,res),-1,np.int32)
     counts = np.zeros((res,res),np.uint16)
     uvdata = mesh.uv_layers['BakeWorksUV'].data
     ids = mesh.attributes['bw_source'].data
@@ -87,12 +91,14 @@ def raster(mesh, res, checkpoint=lambda: None):
         bitangent = np.cross(normal,tangent)*sign[...,None]
         frames[yy[hit],xx[hit]] = np.stack((tangent,bitangent,normal),-1)[hit]
         owners[yy[hit],xx[hit]] = ids[tri.polygon_index].value
+        if include_charts:charts[yy[hit],xx[hit]]=face_labels[tri.polygon_index]
     overlaps = int((counts>1).sum())
     if overlaps:
         raise RuntimeError(f'Atlas packing produced {overlaps} overlapping pixel centers. Increase resolution or reduce margin.')
     valid = owners>=0
     if not valid.any(): raise RuntimeError('No atlas texels were rasterized. Increase resolution.')
-    return frames,owners,valid,{'overlapping_pixel_centers':overlaps,'degenerate_uv_triangles':degenerate,'occupied_pixels':int(valid.sum())}
+    result=(frames,owners,valid,{'overlapping_pixel_centers':overlaps,'degenerate_uv_triangles':degenerate,'occupied_pixels':int(valid.sum())})
+    return result+(charts,) if include_charts else result
 
 
 def compose_normal(base_world, moment, alpha):
@@ -106,9 +112,30 @@ def compose_normal(base_world, moment, alpha):
     return result
 
 
-def repair(data,covered,valid,owners,iterations=4):
+def copy_sample(data,destination,source,frames=None):
+    for key,array in data.items():
+        value=array[source]
+        if key=='normal_native' and frames is not None:
+            world=np.einsum('...ij,...j->...i',frames[source],unit(value*2-1))
+            value=unit(np.einsum('...ji,...j->...i',frames[destination],world))*.5+.5
+        array[destination]=value
+
+
+def edge_band(valid,charts):
+    edge=np.zeros_like(valid)
+    for dy,dx in ((-1,0),(1,0),(0,-1),(0,1)):
+        other=np.roll(charts,(dy,dx),(0,1))
+        if dy<0:other[dy:]=-1
+        elif dy>0:other[:dy]=-1
+        if dx<0:other[:,dx:]=-1
+        elif dx>0:other[:,:dx]=-1
+        edge|=valid&(other!=charts)
+    return edge
+
+
+def repair(data,covered,valid,owners,iterations=4,frames=None,eligible=None):
     """Repair bake subpixel edge misses within occupied UV islands only."""
-    arrays=list(data.values());known=covered.copy()&valid
+    known=covered.copy()&valid
     for _ in range(iterations):
         if np.all(known[valid]):break
         old=known.copy()
@@ -119,21 +146,25 @@ def repair(data,covered,valid,owners,iterations=4):
             if dx<0:candidates[:,dx:]=False
             elif dx>0:candidates[:,:dx]=False
             take=valid&~known&candidates&(owners==np.roll(owners,(dy,dx),(0,1)))
-            for array in arrays:array[take]=np.roll(array,(dy,dx),(0,1))[take]
+            if eligible is not None:take&=eligible
+            y,x=np.nonzero(take)
+            copy_sample(data,(y,x),(y-dy,x-dx),frames)
             known[take]=True
     return known
 
 
-def repair_isolated(data,known,valid,owners,limit=16):
+def repair_isolated(data,known,valid,owners,limit=16,frames=None,max_distance=None,eligible=None):
     missing=np.argwhere(valid&~known)
     if len(missing)>limit:return len(missing)
     for y,x in missing:
+        if eligible is not None and not eligible[y,x]:continue
         candidates=np.argwhere(known&(owners==owners[y,x]))
-        if not len(candidates):return len(missing)
+        if not len(candidates):continue
         distance=((candidates-(y,x))**2).sum(-1);yy,xx=candidates[distance.argmin()]
-        for key,array in data.items():array[y,x]=array[yy,xx]
+        if max_distance is not None and distance.min()>max_distance**2:continue
+        copy_sample(data,(y,x),(yy,xx),frames)
         # An isolated subpixel island has no compatible neighboring tangent
         # basis. Use its geometric normal rather than another chart's normal.
-        data['normal_native'][y,x]=(.5,.5,1)
+        if frames is None:data['normal_native'][y,x]=(.5,.5,1)
         known[y,x]=True
     return int((valid&~known).sum())

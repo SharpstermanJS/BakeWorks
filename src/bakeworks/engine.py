@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from . import materials, pixels, atlas, target as target_tools
+from . import materials, pixels, atlas, receivers, target as target_tools
 
 class Cancelled(Exception):
     pass
@@ -93,6 +93,110 @@ def bake(scene,target,sources,res,channel,checkpoint,weighted=False):
         material.node_tree.nodes.remove(node)
         bpy.data.images.remove(image)
     return result
+
+
+def bake_components(scene,target,copies,indices,names,res,channels,owners,valid,checkpoint,stage):
+    """Sample each output component from its own source in the final atlas."""
+    data={};coverage=np.zeros((res,res),bool);records=[]
+    passes=['normal_native']+channels
+    for obj in copies:obj.hide_render=True
+    target.hide_render=True
+    try:
+        for number,index in enumerate(indices):
+            checkpoint();source=copies[index];source.hide_render=False
+            receiver,record=receivers.component(target,index,scene.collection)
+            try:
+                mask=valid&(owners==index)
+                stage('Checking base projection coverage / '+names[index],.19+.33*number/len(indices))
+                hits=bake(scene,receiver,[source],res,'coverage',checkpoint)[...,0]>.5
+                coverage[mask]=hits[mask]
+                record.update(source=names[index],owned_texels=int(mask.sum()),missed_texels=int((mask&~hits).sum()))
+                for step,channel in enumerate(passes):
+                    stage('Baking base '+channel.replace('_',' ')+' / '+names[index],
+                          .19+.33*(number+(step+1)/(len(passes)+1))/len(indices))
+                    sample=bake(scene,receiver,[source],res,channel,checkpoint)
+                    if channel not in data:data[channel]=np.zeros_like(sample)
+                    data[channel][mask]=sample[mask]
+                records.append(record)
+            finally:
+                mesh=receiver.data;bpy.data.objects.remove(receiver,do_unlink=True);bpy.data.meshes.remove(mesh)
+                source.hide_render=True
+    finally:
+        target.hide_render=False
+    return data,coverage,records
+
+
+def resample_edges(scene,target,copies,indices,data,known,valid,owners,charts,frames,res,checkpoint,stage,target_mode):
+    """Recover a few UV-edge pixels from actual samples inside their footprint.
+
+    A 64-square crop covers three destination pixels: enough subpixel samples
+    for tiny charts, without allocating another full-resolution atlas. Source
+    coordinates stay unchanged. Uniform receiver UV scale preserves handedness.
+    """
+    missing=np.argwhere(valid&~known);records=[]
+    if len(missing)>16:return records
+    eligible=pixels.edge_band(valid,charts)
+    labels=atlas.face_charts(target.data,split_normals=True)
+    original_uv=atlas.coordinates(target.data)
+    hidden={o:o.hide_render for o in copies};target_hidden=target.hide_render
+    original_cage=scene.render.bake.cage_object
+    target.hide_render=True
+    try:
+        for y,x in missing:
+            checkpoint()
+            if not eligible[y,x]:continue
+            chosen=[copies[i] for i in indices] if target_mode else [copies[int(owners[y,x])]]
+            for obj in copies:obj.hide_render=obj not in chosen
+            faces=[]
+            for face in target.data.polygons:
+                if labels[face.index]!=charts[y,x]:continue
+                uv=original_uv[list(face.loop_indices)]*res
+                if np.all(uv.max(0)>=np.array((x-1,y-1))) and np.all(uv.min(0)<=np.array((x+2,y+2))):faces.append(face.index)
+            if not faces:continue
+            receiver,_=receivers.subset(target,faces,scene.collection)
+            face_labels=labels[faces];cage=None
+            try:
+                stage(f'Resampling UV edge ({x}, {y})',.525)
+                if scene.render.bake.use_cage:
+                    cage=receivers.recovery_cage(target,receiver,scene.collection,scene.render.bake.cage_extrusion,original_cage)
+                    scene.render.bake.cage_object=cage
+                uv=atlas.coordinates(receiver.data)
+                crop=(uv*res-np.array((x-1,y-1)))/3
+                receiver.data.uv_layers.active.data.foreach_set('uv',crop.astype(np.float32).ravel())
+                high_frames,_,high_valid,_,high_charts=pixels.raster(receiver.data,64,checkpoint,
+                    include_charts=True,face_labels=face_labels)
+                hit=bake(scene,receiver,chosen,64,'coverage',checkpoint)[...,0]>.5
+                yy,xx=np.mgrid[:64,:64]
+                mask=hit&high_valid&(high_charts==charts[y,x])
+                mask&=(np.floor((xx+.5)*3/64)==1)&(np.floor((yy+.5)*3/64)==1)
+                if not mask.any():continue
+                samples={}
+                if 'source_id' in data:
+                    samples['source_id']=bake(scene,receiver,chosen,64,'source_id',checkpoint)
+                    ids=np.rint(samples['source_id'][...,0]).astype(np.int32)
+                    values,counts=np.unique(ids[mask],return_counts=True)
+                    mask&=ids==values[counts.argmax()]
+                for channel,array in data.items():
+                    checkpoint()
+                    sample=samples[channel] if channel in samples else bake(scene,receiver,chosen,64,channel,checkpoint)
+                    if channel=='normal_native':
+                        world=np.einsum('...ij,...j->...i',high_frames[mask],pixels.unit(sample[mask]*2-1))
+                        normal=pixels.unit(world.mean(0))
+                        array[y,x]=pixels.unit(frames[y,x].T@normal)*.5+.5
+                    else:array[y,x]=sample[mask].mean(0)
+                known[y,x]=True
+                records.append({'x':int(x),'y':int(y),'chart':int(charts[y,x]),'samples':int(mask.sum()),
+                                'receiver_faces':len(faces),'source_indices':indices if target_mode else [int(owners[y,x])]})
+            finally:
+                scene.render.bake.cage_object=original_cage
+                if cage:
+                    mesh=cage.data;bpy.data.objects.remove(cage,do_unlink=True);bpy.data.meshes.remove(mesh)
+                mesh=receiver.data;bpy.data.objects.remove(receiver,do_unlink=True);bpy.data.meshes.remove(mesh)
+    finally:
+        for obj,value in hidden.items():obj.hide_render=value
+        scene.render.bake.cage_object=original_cage
+        target.hide_render=target_hidden
+    return records
 
 
 def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:False):
@@ -178,7 +282,8 @@ def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:
         requested_margin=margin
         if target_mode:
             target=target_tools.capture(scene,work,settings,names,checkpoint)
-            select(work,[target],target);bpy.ops.object.transform_apply(location=True,rotation=True,scale=True)
+            receivers.freeze_world(target)
+            select(work,[target],target)
             stub=bpy.data.materials.new('BW_destination');stub.use_nodes=True;target.data.materials.append(stub)
             if settings.get('target_auto_uv',False):
                 margin,packing_stats,uv_warnings=atlas.build(target,res,margin,checkpoint,manual=manual_padding)
@@ -197,9 +302,9 @@ def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:
                 o=copies[i];t=bpy.data.objects.new('BW_target',o.data.copy());t.matrix_world=o.matrix_world.copy();work.collection.objects.link(t)
                 attr=t.data.attributes.get('bw_source') or t.data.attributes.new('bw_source','INT','FACE')
                 for item in attr.data:item.value=i
+                receivers.freeze_world(t)
                 targets.append(t)
             select(work,targets,targets[0]);bpy.ops.object.join();target=targets[0]
-            bpy.ops.object.transform_apply(location=True,rotation=True,scale=True)
             for uv in list(target.data.uv_layers):target.data.uv_layers.remove(uv)
             target.data.uv_layers.new(name='BakeWorksUV')
             tri=target.modifiers.new('BW_triangulate','TRIANGULATE')
@@ -217,14 +322,15 @@ def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:
         if target_mode:
             from .triangulation import uv_validate
             uv_validate(target.data,checkpoint)
-        frames,owners,valid,uvstats=pixels.raster(target.data,res,checkpoint)
+        normal_preservation=receivers.validate_normals(target.data)
+        frames,owners,valid,uvstats,charts=pixels.raster(target.data,res,checkpoint,include_charts=True)
         uvstats.update(packing_stats)
         if target_mode and uvstats['degenerate_uv_triangles']:raise RuntimeError('Target UVs contain degenerate triangles; repair the atlas before baking.')
         for i in decal_indices:copies[i].hide_render=True
-        data={};channel_list=list(materials.CHANNELS)
-        stage('Checking base projection coverage',.19)
-        base_coverage=bake(work,target,bases,res,'coverage',checkpoint)[...,0]>.5
+        data={};channel_list=list(materials.CHANNELS);base_sampling=[]
         if target_mode:
+            stage('Checking base projection coverage',.19)
+            base_coverage=bake(work,target,bases,res,'coverage',checkpoint)[...,0]>.5
             missed_count=int((valid&~base_coverage).sum())
             if missed_count>max(16,int(valid.sum()*.005)):
                 raise RuntimeError(f'Projection missed {missed_count} target texels. Increase cage extrusion/ray distance, supply a custom cage, or align the source and target.')
@@ -232,15 +338,24 @@ def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:
                 for mat in source_mats([copies[i]]):mat['bw_owner']=i+1
             data['source_id']=bake(work,target,bases,res,'source_id',checkpoint)
 
-        for index,channel in enumerate(['normal_native']+channel_list):
-            stage('Baking base '+channel.replace('_',' '),.20+.32*index/(len(channel_list)+1))
-            data[channel]=bake(work,target,bases,res,channel,checkpoint)
+            for index,channel in enumerate(['normal_native']+channel_list):
+                stage('Baking base '+channel.replace('_',' '),.20+.32*index/(len(channel_list)+1))
+                data[channel]=bake(work,target,bases,res,channel,checkpoint)
+        else:
+            data,base_coverage,base_sampling=bake_components(work,target,copies,base_indices,names,res,
+                channel_list,owners,valid,checkpoint,stage)
         missed=int((valid&~base_coverage).sum())
-        known=pixels.repair(data,base_coverage,valid,owners)
+        edges=pixels.edge_band(valid,charts)
+        known=pixels.repair(data,base_coverage,valid,charts,frames=frames,eligible=edges)
         isolated=int((valid&~known).sum())
-        remaining=pixels.repair_isolated(data,known,valid,owners)
+        remaining=pixels.repair_isolated(data,known,valid,charts,frames=frames,max_distance=2,eligible=edges)
+        edge_samples=[]
         if remaining:
-            raise RuntimeError(f'Projection missed {remaining} isolated atlas texels. Increase resolution, reduce padding, or check thin/intersecting surfaces.')
+            edge_samples=resample_edges(work,target,copies,base_indices,data,known,valid,owners,charts,frames,
+                res,checkpoint,stage,target_mode)
+            remaining=int((valid&~known).sum())
+        if remaining:
+            raise RuntimeError(f'Projection missed {remaining} atlas texels without a compatible same-island edge sample. Increase resolution, reduce padding, or check thin/intersecting surfaces and projection settings.')
         if target_mode:owners=np.rint(data.pop('source_id')[...,0]).astype(np.int32)-1
         normal_tangent=pixels.unit(data.pop('normal_native')*2-1)
         normal_world=np.einsum('...ij,...j->...i',frames,normal_tangent)
@@ -299,6 +414,7 @@ def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:
             paths[channel]=path
             written.append(path)
         name=settings.get('asset_name','Asset_Baked')
+        target.data.attributes.remove(target.data.attributes[receivers.EXPECTED])
         target.name=name;target.data.name=name;target['bakeworks_output']=True
         target['bakeworks_sources']=json.dumps(names);target['bakeworks_normal_y']=settings.get('normal_y','OPENGL')
         target.data.materials.clear();target.data.materials.append(materials.final_material(name,paths,settings,constants))
@@ -309,6 +425,8 @@ def run(scene,names,output,settings,progress=lambda *args:None,cancelled=lambda:
         bpy.data.libraries.write(str(asset),{collection},path_remap='RELATIVE',fake_user=True)
         result={'asset':str(asset),'collection':collection.name,'object':target.name,'textures':{k:str(v) for k,v in paths.items()},
                 'mode':'TARGET' if target_mode else 'BAKE','target_name':settings.get('target_name'),'projection':{'extrusion':projection_extrusion,'max_ray_distance':projection_ray,'custom_cage':settings.get('cage_name','')} if target_mode else None,'resolution':res,'normal_y':settings.get('normal_y','OPENGL'),'margin':margin,'requested_margin':requested_margin,'padding_mode':'MANUAL' if manual_padding else 'AUTO','uv':uvstats,'uv_warnings':uv_warnings,'sources':records,'repaired_projection_edge_texels':missed,'isolated_subpixel_island_texels':isolated,
+                'base_sampling':'PROJECTED_SOURCES' if target_mode else 'MATCHING_SOURCE','components':base_sampling,'normal_preservation':normal_preservation,
+                'resampled_edge_texels':edge_samples,'unresolved_projection_texels':remaining,
                 'output_vertices':len(target.data.vertices),'output_polygons':len(target.data.polygons),'output_triangles':len(target.data.loop_triangles),'triangulate_output':bool(settings.get('triangulate_output',True)) if target_mode else True,'bake_topology':[list(p.vertices) for p in target.data.polygons] if target_mode else None,'decals':decal_stats,
                 'normal_negative_z_pixels':int((normal_tangent[valid,2]<0).sum()),'normal_nonfinite':0,
                 'seconds':time.monotonic()-started,'warnings':uv_warnings+['Finite atlas resolution filters procedural microdetail; partial-alpha BSDF mixtures use vector/material interpolation.']}
