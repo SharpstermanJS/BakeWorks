@@ -65,3 +65,10 @@ bake_report.json
 *.zip
 /dist/*
 !/dist/bakeworks-*.zip
+
+# Local studies, review artifacts and reports are never publication inputs
+/release0*/
+/scene*_diagnosis/
+/*_study/
+/Cylinder_Baked/
+!/dist/SHA256SUMS.txt

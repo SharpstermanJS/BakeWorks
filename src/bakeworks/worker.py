@@ -10,6 +10,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from bakeworks.engine import run,Cancelled
 from bakeworks.storage import remove_owned_tree
 from bakeworks.publish import preflight,publish
+from bakeworks.errors import describe
 
 
 def pack_result(result,checkpoint):
@@ -98,7 +99,8 @@ def main():
                 warning=remove_owned_tree(output,Path(request['output_root']))
                 if warning:warnings.append(warning)
         except OSError as cleanup_error:warnings.append('Output preserved because cleanup status could not be checked: '+str(cleanup_error))
-        try:status(str(exc),0,state='CANCELLED' if isinstance(exc,Cancelled) else 'ERROR',cleanup_warnings=warnings)
+        summary,details=describe(exc)
+        try:status(str(exc) if isinstance(exc,Cancelled) else summary,0,state='CANCELLED' if isinstance(exc,Cancelled) else 'ERROR',error_details=details,cleanup_warnings=warnings)
         except OSError as status_error:print('Could not write error status:',status_error,flush=True)
         raise
 

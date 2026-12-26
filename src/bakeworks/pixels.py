@@ -115,7 +115,7 @@ def compose_normal(base_world, moment, alpha):
 def copy_sample(data,destination,source,frames=None):
     for key,array in data.items():
         value=array[source]
-        if key=='normal_native' and frames is not None:
+        if key in ('normal_native','coat_normal_native') and frames is not None:
             world=np.einsum('...ij,...j->...i',frames[source],unit(value*2-1))
             value=unit(np.einsum('...ji,...j->...i',frames[destination],world))*.5+.5
         array[destination]=value

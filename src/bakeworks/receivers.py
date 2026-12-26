@@ -25,6 +25,19 @@ def set_corner_normals(mesh,normals):
         mesh.normals_split_custom_set(values.tolist());mesh.update()
 
 
+def copy_evaluated_normals(mesh,normals):
+    """Retain evaluated float vectors exactly: re-normalizing changes Mikk fans."""
+    values=np.asarray(normals,dtype=np.float32)
+    attr=mesh.attributes.get('custom_normal')
+    if attr:mesh.attributes.remove(attr)
+    attr=mesh.attributes.new('custom_normal','FLOAT_VECTOR','CORNER')
+    attr.data.foreach_set('vector',values.ravel());mesh.update()
+    actual=np.array([tuple(n.vector) for n in mesh.corner_normals],dtype=np.float32)
+    if not mesh.has_custom_normals or not np.array_equal(actual,values):
+        mesh.attributes.remove(attr)
+        set_corner_normals(mesh,normals)
+
+
 def freeze_world(obj):
     """Capture normals before transforming, then use one normal storage format.
 
@@ -94,7 +107,7 @@ def subset(target,face_indices,collection,check_basis=False):
         edge.use_edge_sharp=sharp;edge.use_seam=seam
     uv=result.uv_layers.new(name='BakeWorksUV')
     for item,old in zip(uv.data,loops):item.uv=mesh.uv_layers['BakeWorksUV'].data[old].uv
-    set_corner_normals(result,[tuple(mesh.corner_normals[li].vector) for li in loops])
+    copy_evaluated_normals(result,[tuple(mesh.corner_normals[li].vector) for li in loops])
     result.materials.append(mesh.materials[0])
     result.calc_tangents(uvmap='BakeWorksUV')
     tangent_error=0.;normal_error=0.

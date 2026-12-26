@@ -74,7 +74,7 @@ def automatic_padding(resolution):
     return min(8, max(1, int(resolution)//256))
 
 
-def build(target, resolution, requested_padding, checkpoint=lambda: None, manual=False):
+def build(target, resolution, requested_padding, checkpoint=lambda: None, manual=False, repair_self_overlaps=False):
     """Keep area-based density; cap gutters and compare with a no-gutter reference.
 
     A requested pixel value is a maximum, capped at 1 px per 256 px of texture
@@ -90,6 +90,10 @@ def build(target, resolution, requested_padding, checkpoint=lambda: None, manual
     bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0, correct_aspect=False)
     bpy.ops.uv.average_islands_scale()
     bpy.ops.object.mode_set(mode='OBJECT')
+    repair_stats=None
+    if repair_self_overlaps:
+        from .uv_repair import repair
+        repair_stats=repair(mesh,checkpoint)
     unwrapped = coordinates(mesh)
 
     def attempt(padding):
@@ -145,4 +149,5 @@ def build(target, resolution, requested_padding, checkpoint=lambda: None, manual
                   'reference_surface_fraction': baseline['surface_fraction'],
                   'retained_surface_fraction': stats['surface_fraction']/max(baseline['surface_fraction'], 1e-20),
                   'packing_attempts': attempts})
+    if repair_stats is not None:stats['self_overlap_repair']=repair_stats
     return padding, stats, warnings

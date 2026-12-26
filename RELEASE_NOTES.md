@@ -1,35 +1,43 @@
-# BakeWorks v0.4.2 Beta
+# BakeWorks v0.4.6 Beta
 
-An update to the existing Bake and Bake to Target workflows, with corrected output normals and source sampling, plus GLB export of completed baked assets.
+An update from v0.4.2 that broadens material baking, improves UV/decal handling, adds configurable GLB material handling, and makes failures easier to understand.
 
-## Highlights
+## Changes since v0.4.2
 
-- Fixed the disabled Bake button.
-- Bake now samples each output component from its corresponding evaluated source, preventing detail from bleeding between nearby objects.
-- Preserved evaluated corner normals through transforms and merging. Bake to Target shares the normal checks while retaining multi-source projection, the target atlas and cage correspondence.
-- Improved UV-edge recovery using actual source samples and compatible tangent frames.
-- Added Export GLB for an existing baked output: one self-contained file with PBR textures, normals and tangents. DirectX maps are converted temporarily for glTF's OpenGL convention; originals remain unchanged.
+- **UV preparation:** regular Bake separates self-overlapping projected UV charts while preserving evaluated geometry and shading. This does not repair every intersecting bevel or warped face.
+- **Broader materials:** retain supported coat, transmission, IOR, specular and other Principled inputs as maps or constants. Generate a separate coat normal only when needed, skip unused optional channels, and keep unlit base color and HDR emission.
+- **GLB export options:** Single Material is the default and gives one material slot/one Painter Texture Set, treating optical transmission as opaque for export. Preserve Transmission retains supported transmission with only the required render-class/IOR splits. Both share the existing atlas, need no rebake, and leave the Blender asset and textures unchanged. Alpha opacity is not derived from transmission.
+- **Decal receivers:** validate disconnected/mirrored decal pieces against selected host geometry, correct stale parent/Data Transfer hints automatically when a host is clear, and preserve isolation. No parenting requirement. Missing/ambiguous hosts or zero retained coverage stop with an explanation; optional `bakeworks_receiver` provides explicit assignment.
+- **Clearer errors:** short sidebar summaries, expandable Error Details below Advanced, and Open Full Log. Detailed counts and file paths stay out of the main status; old error state clears when a new bake starts.
+- **Preserved workflow:** one Blender output mesh/material/atlas, native Cycles normals, alpha-aware decals, both normal conventions, Bake to Target cages/projection, cancellation and source preservation. Proven small-gap recovery and constant/unused-channel handling remain in place.
 
 ## Install or update
 
-Download **bakeworks-0.4.2.zip**, keep it zipped, and use **Edit > Preferences > Add-ons > Install from Disk**. Enable BakeWorks and fully restart Blender after upgrading. Open the BakeWorks tab in the 3D Viewport sidebar with **N**.
+Download **bakeworks-0.4.6.zip**, keep it zipped, and use **Edit > Preferences > Add-ons > Install from Disk**. Enable BakeWorks and fully restart Blender after updating. Press **N** in the 3D Viewport and open BakeWorks.
 
-Blender displays version **0.4.2**. This release is a **Beta** for Blender 5.0+, with primary testing in Blender 5.2. Do not install GitHub's source archive in place of the extension ZIP.
+Requires Blender **5.0+**, with primary testing in **5.2**. Blender displays version **0.4.6**; this release is **Beta**. GitHub's source archive is not the installable extension ZIP. Existing baked outputs can switch GLB material modes without rebaking.
 
-## GLB transmission limitation
+## Compatibility and known limits
 
-Export includes Base Color, Roughness, Metallic, Normal, Emission and AO. Glass-like transmission/translucency is currently omitted, so transmissive parts may import opaque. Emission is supported. Transmission and alpha opacity are different properties; BakeWorks does not convert transmission into an opacity mask. Export preserves the existing Blender asset and textures.
+- Baking uses CPU Cycles. Complex assets can take minutes and substantial memory. This release does not enable the experimental direct-normal shortcut or claim a general normal-pass speedup.
+- Source materials must meet the documented evaluated Principled-graph requirements. Active subsurface, anisotropy, sheen, thin film, volume/displacement shaders and shader mixtures remain unsupported. Mixed thin-wall/solid settings and spatially varying IOR within a face have export restrictions.
+- Single Material intentionally removes optical transmission/refraction in the GLB, retaining coverage alpha. A nonuniform/unproved map-driven IOR uses a reported IOR 1.5 approximation. Preserve Transmission retains its scalar-IOR regions and transmission-aware AO.
+- Painter 12.2.1 imports standard PBR fill layers, but advanced coat/transmission/IOR channels need explicit shader/channel setup. Unreal 5.7.4's stock Interchange glass parent prioritizes transmission over coating and does not automatically bind glass emission. Equivalent combined-lobe rendering can require a custom layered/Substrate material.
+- glTF cannot reproduce Blender Diffuse Roughness, Coat IOR or Coat Tint exactly. Specular intensity may clamp and glass thickness is estimated. Export reports list approximations; original Blender values/maps remain available.
+- Native normal projection can retain local outliers on tightly packed cable/tie regions. Finite resolution filters procedural detail; alpha mixtures use channel/vector compositing. Neither successful baking nor GLB import certifies lossless visual equivalence. Tiny tangent-rounding differences can occur at exported material boundaries.
+- UV repair and improved errors do not fix every warped face or intersecting bevel. Projection can still fail; inspect the named object and prepare/triangulate a duplicate when appropriate. Geometry failure thresholds and the high-to-low pipeline are unchanged by the error/UI work.
+- Decal contact sampling is bounded. Tiny contacts, ambiguous overlapping hosts or a connected decal spanning multiple hosts may need preparation or explicit assignment. Previously baked outputs cannot yet be used as Bake sources to add another decal.
 
-## Testing and limitations
+## Validation and package integrity
 
-The working build was exercised in Blender 5.0.1 and 5.2.0 LTS with actual bakes, masked decals, mixed custom normals, transformed components, cages, both normal conventions, cancellation, cleanup and native GLB export. Full asset and simplified-target tests completed in Blender 5.2 with no unresolved projection texels. Fine shader detail can still look grainier than the original at low atlas resolutions; complete material visual parity is not claimed.
+This ZIP is the exact manually tested v0.4.6 build. Earlier development checks covered Blender 5.0/5.2, acceptance bakes in both workflows, custom/weighted normals and hard edges, rotated UVs, procedural detail, materials/decals, cancellation and GLB modes. Native Painter and Unreal checks were performed during v0.4.4/v0.4.5 development; v0.4.6 used new-asset export smoke checks rather than repeating those imports. Later error/UI refinements were verified separately, including the actual geometry failure and log retention. Full acceptance bakes were not repeated solely for publication preparation.
 
-Complex CPU bakes and edge recovery can take several minutes and require substantial memory. This release does not add a performance optimization pass or other new features beyond the tested build. Previous baked outputs still cannot be used as Bake sources for adding another decal.
+Publication preparation verifies ZIP/source identity, numeric version, reproducible rebuilding, clean commit contents and privacy exclusions. No functional changes were introduced, and no private scenes, commercial asset files, credentials or development logs are included. Earlier releases remain unchanged.
 
-The installable ZIP is preserved byte-for-byte from the tested build. Its SHA-256 is:
+SHA-256 of `bakeworks-0.4.6.zip`:
 
 ```text
-1874b14172f6c668bd57ca047d57fd8b0a8d7e1f70dfbd20590e3b79cca2583c
+7976ebef9a843a3ff5f3a5fcb9d97952093abc9d54cfdb57927ab478d7020bc9
 ```
 
-Licensed under **GPL-3.0-or-later**, with the full license included. Private test scenes, commercial assets and development artifacts are excluded.
+See [installation](INSTALL.md), [README](README.md), [changelog](CHANGELOG.md) and [distribution checksums](dist/SHA256SUMS.txt). Licensed under **GPL-3.0-or-later**, with the full license included.

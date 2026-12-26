@@ -1,5 +1,6 @@
 """Copy and evaluate source shader data without vendor-specific code."""
 import bpy
+from . import features
 
 CHANNELS = {
     'base_color':('Base Color','COLOR'), 'roughness':('Roughness','VALUE'),
@@ -8,7 +9,11 @@ CHANNELS = {
     'diffuse_roughness':('Diffuse Roughness','VALUE'),
     'transmission':('Transmission Weight','VALUE'),
     'ior':('IOR','VALUE'),
+    'coat_weight':('Coat Weight','VALUE'), 'coat_roughness':('Coat Roughness','VALUE'),
+    'coat_ior':('Coat IOR','VALUE'), 'coat_tint':('Coat Tint','COLOR'),
+    'specular_tint':('Specular Tint','COLOR'),
 }
+COAT_PARAMETERS={'coat_roughness','coat_ior','coat_tint'}
 
 
 def principled(material):
@@ -32,17 +37,7 @@ def principled(material):
 
 
 def constant(socket, seen=None):
-    if not socket.is_linked:
-        value=getattr(socket,'default_value',None)
-        try: return tuple(value)
-        except TypeError: return value
-    n=socket.links[0].from_node
-    if n.type=='VALUE': return n.outputs[0].default_value
-    if n.type=='RGB': return tuple(n.outputs[0].default_value)
-    if n.type=='MIX_RGB':
-        a,b=constant(n.inputs[1]),constant(n.inputs[2])
-        if a==b and n.blend_type=='MIX': return a
-    return None
+    return features.constant(socket,seen)
 
 
 def zero(value):
@@ -56,13 +51,6 @@ def validate(material):
     for name in ('Subsurface Weight','Anisotropic','Sheen Weight','Thin Film Thickness'):
         if name in p.inputs and not zero(constant(p.inputs[name])):
             raise RuntimeError(f'Material {material.name}: active {name} is not represented by this PBR atlas. Set it to zero or use a supported material.')
-    if not zero(constant(p.inputs['Coat Weight'])):
-        raise RuntimeError(f'Material {material.name}: active coat is not supported yet; independent coat normals cannot fit one normal map.')
-    if 'Thin Wall' in p.inputs and not zero(constant(p.inputs['Thin Wall'])):
-        raise RuntimeError(f'Material {material.name}: Thin Wall transmission is unsupported in this unified material.')
-    tint=constant(p.inputs['Specular Tint'])
-    if tint is None or not isinstance(tint,tuple) or any(abs(v-1)>1e-6 for v in tint[:3]):
-        raise RuntimeError(f'Material {material.name}: colored/texture-driven Specular Tint is not supported yet.')
     return p
 
 
@@ -91,6 +79,7 @@ def copy_material(material, source, cache):
                 for link in list(n.outputs['Vector'].links): new.links.new(value.outputs[0],link.to_socket)
         return new
     result=material.copy();result.name='BW_temp_'+material.name
+    result['bakeworks_source_material']=material.name
     # Material.copy already gives a distinct top-level tree; recurse its groups.
     for node in result.node_tree.nodes:
         coordinates(node)
@@ -109,7 +98,7 @@ def route(material, channel, weighted=False):
     tree=material.node_tree;n=tree.nodes;l=tree.links
     p=next(x for x in n if x.type=='BSDF_PRINCIPLED')
     output=next(x for x in n if x.type=='OUTPUT_MATERIAL' and x.is_active_output)
-    if channel=='normal_native':
+    if channel in ('normal_native','coat_normal_native'):
         l.new(p.outputs['BSDF'],output.inputs['Surface']);return
     for node in list(n):
         if node.get('bw_route'): n.remove(node)
@@ -127,9 +116,10 @@ def route(material, channel, weighted=False):
     if channel=='coverage':emit.inputs['Color'].default_value=(1,1,1,1)
     elif channel=='source_id':emit.inputs['Color'].default_value=(float(material.get('bw_owner',1)),)*3+(1,)
     elif channel=='alpha':l.new(alpha.outputs[0],emit.inputs['Color'])
-    elif channel=='normal_world':
+    elif channel in ('normal_world','coat_normal_world'):
         norm=new('ShaderNodeVectorMath');norm.operation='NORMALIZE'
-        if p.inputs['Normal'].is_linked:feed(p.inputs['Normal'],norm.inputs[0])
+        normal_socket=p.inputs['Coat Normal'] if channel=='coat_normal_world' else p.inputs['Normal']
+        if normal_socket.is_linked or any(abs(v)>1e-8 for v in normal_socket.default_value):feed(normal_socket,norm.inputs[0])
         else:
             geom=new('ShaderNodeNewGeometry');l.new(geom.outputs['Normal'],norm.inputs[0])
         enc=new('ShaderNodeVectorMath');enc.operation='MULTIPLY_ADD';enc.inputs[1].default_value=(.5,)*3;enc.inputs[2].default_value=(.5,)*3
@@ -147,6 +137,13 @@ def route(material, channel, weighted=False):
             if emit.inputs['Color'].is_linked:l.new(emit.inputs['Color'].links[0].from_socket,scale.inputs[0])
             else:scale.inputs[0].default_value=emit.inputs['Color'].default_value[:3]
             feed(p.inputs['Emission Strength'],scale.inputs['Scale']);l.new(scale.outputs[0],emit.inputs['Color'])
+    if weighted and (channel in COAT_PARAMETERS or channel=='coat_normal_world'):
+        coat=new('ShaderNodeMath');coat.operation='MULTIPLY';coat.use_clamp=True
+        feed(p.inputs['Coat Weight'],coat.inputs[0]);coat.inputs[1].default_value=1
+        scale=new('ShaderNodeVectorMath');scale.operation='SCALE'
+        if emit.inputs['Color'].is_linked:l.new(emit.inputs['Color'].links[0].from_socket,scale.inputs[0])
+        else:scale.inputs[0].default_value=emit.inputs['Color'].default_value[:3]
+        l.new(coat.outputs[0],scale.inputs['Scale']);l.new(scale.outputs[0],emit.inputs['Color'])
     if weighted and channel!='alpha':
         scale=new('ShaderNodeVectorMath');scale.operation='SCALE'
         if emit.inputs['Color'].is_linked:l.new(emit.inputs['Color'].links[0].from_socket,scale.inputs[0])
@@ -172,6 +169,14 @@ def final_material(name,paths,settings,constants):
         elif channel in constants:p.inputs[socket].default_value=constants[channel]
     ao=n.new('ShaderNodeMixRGB');ao.blend_type='MULTIPLY';ao.label='Geometric AO (albedo texture remains unlit)'
     ao.inputs[0].default_value=settings.get('ao_strength',1.0);ao.location=(0,200)
+    # AO is a lighting approximation, not absorption in the transmitted lobe.
+    # Keep the original geometric AO image and fade its preview contribution
+    # with transmission. Opaque assets retain their original shader path.
+    if 'transmission' in images and settings.get('ao_strength',1.0):
+        inverse=n.new('ShaderNodeMath');inverse.operation='SUBTRACT';inverse.inputs[0].default_value=1
+        scale=n.new('ShaderNodeMath');scale.operation='MULTIPLY';scale.inputs[1].default_value=settings.get('ao_strength',1.0)
+        l.new(images['transmission'].outputs['Color'],inverse.inputs[1]);l.new(inverse.outputs[0],scale.inputs[0]);l.new(scale.outputs[0],ao.inputs[0])
+    elif 'transmission' in constants:ao.inputs[0].default_value*=1-min(max(constants['transmission'],0),1)
     l.new(images['base_color'].outputs['Color'],ao.inputs[1]);l.new(images['ao'].outputs['Color'],ao.inputs[2]);l.new(ao.outputs[0],p.inputs['Base Color'])
     l.new(images['emission'].outputs['Color'],p.inputs['Emission Color']);p.inputs['Emission Strength'].default_value=1
     normal=n.new('ShaderNodeNormalMap');normal.uv_map='BakeWorksUV';normal.inputs['Strength'].default_value=1;normal.location=(120,-150)
@@ -180,5 +185,16 @@ def final_material(name,paths,settings,constants):
         sep=n.new('ShaderNodeSeparateXYZ');comb=n.new('ShaderNodeCombineXYZ');invert=n.new('ShaderNodeMath');invert.operation='SUBTRACT';invert.inputs[0].default_value=1
         l.new(color,sep.inputs[0]);l.new(sep.outputs['Y'],invert.inputs[1]);l.new(sep.outputs['X'],comb.inputs['X']);l.new(invert.outputs[0],comb.inputs['Y']);l.new(sep.outputs['Z'],comb.inputs['Z']);color=comb.outputs[0]
     l.new(color,normal.inputs['Color']);l.new(normal.outputs[0],p.inputs['Normal'])
+    mode=settings.get('_features',{}).get('coat_normal','NONE')
+    if mode=='BASE':l.new(normal.outputs[0],p.inputs['Coat Normal'])
+    elif mode=='SEPARATE':
+        coat=n.new('ShaderNodeNormalMap');coat.uv_map='BakeWorksUV';coat.label='Coat Normal';coat.inputs['Strength'].default_value=1
+        color=images['coat_normal'].outputs['Color']
+        if settings.get('normal_y','OPENGL')=='DIRECTX':
+            sep=n.new('ShaderNodeSeparateXYZ');comb=n.new('ShaderNodeCombineXYZ');invert=n.new('ShaderNodeMath');invert.operation='SUBTRACT';invert.inputs[0].default_value=1
+            l.new(color,sep.inputs[0]);l.new(sep.outputs['Y'],invert.inputs[1]);l.new(sep.outputs['X'],comb.inputs['X']);l.new(invert.outputs[0],comb.inputs['Y']);l.new(sep.outputs['Z'],comb.inputs['Z']);color=comb.outputs[0]
+        l.new(color,coat.inputs['Color']);l.new(coat.outputs[0],p.inputs['Coat Normal'])
+    if 'Thin Wall' in p.inputs:p.inputs['Thin Wall'].default_value=settings.get('_features',{}).get('thin_wall',False)
+    m['bakeworks_features']=__import__('json').dumps(settings.get('_features',{}))
     m['bakeworks_material']=True
     return m

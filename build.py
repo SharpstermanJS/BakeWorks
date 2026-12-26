@@ -9,7 +9,7 @@ import zipfile
 FILES = (
     '__init__.py', 'atlas.py', 'engine.py', 'jobs.py', 'materials.py',
     'pixels.py', 'publish.py', 'storage.py', 'target.py', 'triangulation.py', 'export_glb.py',
-    'worker.py', 'receivers.py', 'blender_manifest.toml', 'README.md', 'LICENSE.txt',
+    'worker.py', 'receivers.py', 'decal_receivers.py', 'errors.py', 'uv_repair.py', 'features.py', 'export_profiles.py', 'blender_manifest.toml', 'README.md', 'LICENSE.txt',
 )
 
 
